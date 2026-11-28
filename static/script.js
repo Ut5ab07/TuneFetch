@@ -12,6 +12,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const errorText = document.getElementById("error-text");
 
     const videoSection = document.getElementById("video-section");
+    const thumbnailWrapper = document.getElementById("thumbnail-wrapper");
     const videoThumbnail = document.getElementById("video-thumbnail");
     const videoDuration = document.getElementById("video-duration");
     const videoTitle = document.getElementById("video-title");
@@ -24,10 +25,17 @@ document.addEventListener("DOMContentLoaded", () => {
     const downloadSection = document.getElementById("download-section");
     const successText = document.getElementById("success-text");
     const outputFilename = document.getElementById("output-filename");
+    const singleOutputFilename = document.getElementById("single-output-filename");
+    const playlistResults = document.getElementById("playlist-results");
+    const playlistDownloadList = document.getElementById("playlist-download-list");
+    const playlistFailures = document.getElementById("playlist-failures");
+    const previewBox = document.querySelector(".preview-box");
+    const singleDownloadActions = document.querySelector(".download-actions");
     const audioPreview = document.getElementById("audio-preview");
     const downloadBtn = document.getElementById("download-btn");
 
     let analyzedUrl = "";
+    let analyzedIsPlaylist = false;
     let supportedQualities = ["128", "192", "256", "320"];
     let currentBlobUrl = null;
 
@@ -129,11 +137,15 @@ document.addEventListener("DOMContentLoaded", () => {
         audioPreview.removeAttribute("src");
         audioPreview.load();
         revokeCurrentBlob();
+        playlistResults.classList.add("hidden");
+        playlistDownloadList.replaceChildren();
+        playlistFailures.replaceChildren();
+        playlistFailures.classList.add("hidden");
 
         const qualityLabel = format === "wav" ? "Lossless" : `${quality} kbps`;
         showStatus(`Downloading and converting audio to ${format.toUpperCase()} (${qualityLabel})...`);
 
-        const response = await fetch("/process", {
+        const response = await fetch(analyzedIsPlaylist ? "/process-playlist" : "/process", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -145,7 +157,49 @@ document.addEventListener("DOMContentLoaded", () => {
 
         const data = await response.json();
         if (!response.ok) {
-            throw new Error(data.error || "Audio processing failed.");
+            const failedTracks = (data.failed || [])
+                .map((failure) => `${failure.title}: ${failure.error}`)
+                .join("; ");
+            throw new Error([data.error || "Audio processing failed.", failedTracks]
+                .filter(Boolean)
+                .join(" "));
+        }
+
+        if (analyzedIsPlaylist) {
+            hideStatus();
+            successText.textContent = `${data.message} Format: ${format.toUpperCase()} (${qualityLabel}).`;
+            outputFilename.textContent = "Download tracks individually:";
+
+            data.tracks.forEach((track) => {
+                const item = document.createElement("li");
+                const link = document.createElement("a");
+                link.href = track.download_url;
+                link.textContent = track.download_name;
+                link.setAttribute("download", track.download_name);
+                item.appendChild(link);
+                playlistDownloadList.appendChild(item);
+            });
+
+            if (data.failed && data.failed.length > 0) {
+                const heading = document.createElement("p");
+                heading.textContent = `Skipped ${data.failed.length} unavailable or unsupported track(s):`;
+                playlistFailures.appendChild(heading);
+
+                const failedList = document.createElement("ul");
+                data.failed.forEach((failure) => {
+                    const item = document.createElement("li");
+                    item.textContent = `${failure.title}: ${failure.error}`;
+                    failedList.appendChild(item);
+                });
+                playlistFailures.appendChild(failedList);
+                playlistFailures.classList.remove("hidden");
+            }
+
+            previewBox.classList.add("hidden");
+            singleDownloadActions.classList.add("hidden");
+            playlistResults.classList.remove("hidden");
+            downloadSection.classList.remove("hidden");
+            return;
         }
 
         showStatus("Starting download...");
@@ -159,7 +213,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
         hideStatus();
         successText.textContent = `Audio ready (${format.toUpperCase()} · ${qualityLabel}). Download started automatically.`;
-        outputFilename.textContent = `File: ${data.download_name}`;
+        singleOutputFilename.textContent = `File: ${data.download_name}`;
 
         audioPreview.src = currentBlobUrl;
         audioPreview.load();
@@ -167,6 +221,8 @@ document.addEventListener("DOMContentLoaded", () => {
         downloadBtn.href = currentBlobUrl;
         downloadBtn.setAttribute("download", data.download_name);
 
+        previewBox.classList.remove("hidden");
+        singleDownloadActions.classList.remove("hidden");
         downloadSection.classList.remove("hidden");
         triggerDownload(currentBlobUrl, data.download_name);
     }
@@ -227,12 +283,21 @@ document.addEventListener("DOMContentLoaded", () => {
             }
 
             analyzedUrl = data.normalized_url || url;
-            videoThumbnail.src = data.thumbnail || "";
+            analyzedIsPlaylist = data.type === "playlist";
+            thumbnailWrapper.classList.toggle("hidden", analyzedIsPlaylist);
+            videoThumbnail.src = analyzedIsPlaylist ? "" : (data.thumbnail || "");
             videoThumbnail.alt = data.title ? `${data.title} thumbnail` : "Video thumbnail";
-            videoDuration.textContent = data.duration_formatted || "0:00";
+            videoDuration.textContent = analyzedIsPlaylist
+                ? `${data.entry_count} tracks`
+                : (data.duration_formatted || "0:00");
             videoTitle.textContent = data.title || "Untitled Video";
             videoChannel.textContent = data.channel ? `Channel: ${data.channel}` : "Channel: Unavailable";
-            videoMeta.textContent = data.duration_formatted ? `Duration: ${data.duration_formatted}` : "";
+            videoMeta.textContent = analyzedIsPlaylist
+                ? (data.playlist_truncated
+                    ? `Playlist has more than ${data.max_playlist_videos} tracks; the first ${data.max_playlist_videos} will be processed`
+                    : `Playlist · ${data.entry_count} tracks (maximum ${data.max_playlist_videos})`)
+                : (data.duration_formatted ? `Duration: ${data.duration_formatted}` : "");
+            processBtn.textContent = analyzedIsPlaylist ? "Process Playlist" : "Process Audio";
 
             if (Array.isArray(data.supported_qualities) && data.supported_qualities.length > 0) {
                 supportedQualities = data.supported_qualities;
@@ -243,7 +308,11 @@ document.addEventListener("DOMContentLoaded", () => {
             updateQualityOptions(true);
             videoSection.classList.remove("hidden");
 
-            await processAudio();
+            if (!analyzedIsPlaylist) {
+                await processAudio();
+            } else {
+                hideStatus();
+            }
         } catch (err) {
             showError(err.message || "Something went wrong while analyzing or downloading the audio.");
         } finally {

@@ -1,6 +1,6 @@
 # TuneFetch — Simple Audio Downloader
 
-TuneFetch is a lightweight web application built with Python, Flask, HTML, CSS, JavaScript, `yt-dlp`, and FFmpeg. It lets you analyze a YouTube video URL (for content you own or have permission to download), choose an audio format and quality, preview the converted track, and download it.
+TuneFetch is a lightweight web application built with Python, Flask, HTML, CSS, JavaScript, `yt-dlp`, and FFmpeg. It lets you analyze a YouTube video or playlist URL (for content you own or have permission to download), choose an audio format and quality, preview a converted track, and download it. Playlist tracks are processed together and offered as individual downloads.
 
 ## Project Structure
 
@@ -17,6 +17,9 @@ TuneFetch/
 ├── static/
 │   ├── style.css
 │   └── script.js
+│
+├── tests/
+│   └── test_playlist_support.py
 │
 └── downloads/
 ```
@@ -80,8 +83,8 @@ http://127.0.0.1:5000
 
 ## Security & Limits
 
-- Only processes YouTube video URLs (`youtube.com`, `youtu.be`, `music.youtube.com`).
-- Restricts downloads to single videos (`noplaylist=True`), excludes live streams, enforces a 30-minute duration limit, and caps source downloads at 100 MB.
+- Only processes YouTube video and playlist URLs (`youtube.com`, `youtu.be`, `music.youtube.com`).
+- Playlist processing handles up to 100 entries per request. If a playlist is longer, its first 100 entries are processed. Each track excludes live streams, enforces a 30-minute duration limit, and caps source downloads at 100 MB.
 - Sanitizes output filenames and prevents directory traversal on `/download/<filename>`.
 - Deletes intermediate temporary files immediately and removes processed files after download (with automatic expiry for un-downloaded previews).
 - Intended strictly for content you own or have permission to download.

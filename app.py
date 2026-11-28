@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+from itertools import islice
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -24,6 +25,7 @@ ALLOWED_HOSTS = {
     "youtu.be",
 }
 YOUTUBE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+PLAYLIST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
 ALLOWED_FORMATS = {"mp3", "m4a", "wav"}
 ALLOWED_QUALITIES = {"128", "192", "256", "320"}
 WINDOWS_RESERVED_NAMES = {
@@ -38,6 +40,7 @@ WINDOWS_RESERVED_NAMES = {
 MAX_URL_LENGTH = 2048
 MAX_DURATION_SECONDS = 30 * 60  # 30 minutes max
 MAX_SOURCE_FILESIZE = 100 * 1024 * 1024  # 100 MB max source download
+MAX_PLAYLIST_VIDEOS = 100
 FFMPEG_TIMEOUT_SECONDS = 180
 FILE_TTL_SECONDS = 15 * 60  # Clean up un-downloaded previews after 15 minutes
 
@@ -70,7 +73,12 @@ def validate_youtube_url(raw_url: str) -> str:
     if parsed.scheme not in {"http", "https"}:
         raise ValueError("URL must start with http:// or https://.")
 
-    if parsed.username or parsed.password or parsed.port is not None:
+    try:
+        has_port = parsed.port is not None
+    except ValueError as exc:
+        raise ValueError("Invalid URL format.") from exc
+
+    if parsed.username or parsed.password or has_port:
         raise ValueError("Invalid URL format.")
 
     host = (parsed.hostname or "").lower()
@@ -97,6 +105,54 @@ def validate_youtube_url(raw_url: str) -> str:
         raise ValueError("Could not find a valid YouTube video ID in that URL.")
 
     return f"https://www.youtube.com/watch?v={video_id}"
+
+
+def validate_youtube_playlist_url(raw_url: str) -> str:
+    """Validate a YouTube playlist URL and return its canonical URL."""
+    if not isinstance(raw_url, str):
+        raise ValueError("Please provide a valid YouTube playlist URL.")
+
+    url = raw_url.strip()
+    if not url or len(url) > MAX_URL_LENGTH:
+        raise ValueError("Please provide a valid YouTube playlist URL.")
+
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError("URL must start with http:// or https://.")
+
+    try:
+        has_port = parsed.port is not None
+    except ValueError as exc:
+        raise ValueError("Invalid URL format.") from exc
+
+    if parsed.username or parsed.password or has_port:
+        raise ValueError("Invalid URL format.")
+
+    host = (parsed.hostname or "").lower()
+    if host not in ALLOWED_HOSTS:
+        raise ValueError("Only YouTube URLs are supported.")
+
+    query_params = parse_qs(parsed.query)
+    playlist_id = query_params.get("list", [""])[0]
+    if parsed.path != "/playlist" or not PLAYLIST_ID_RE.fullmatch(playlist_id):
+        raise ValueError("Could not find a valid YouTube playlist ID in that URL.")
+
+    return f"https://www.youtube.com/playlist?list={playlist_id}"
+
+
+def validate_youtube_url_kind(raw_url: str) -> tuple[str, str]:
+    """Validate a video or playlist URL and return its type and canonical URL."""
+    if isinstance(raw_url, str):
+        parsed = urlparse(raw_url.strip())
+        query_params = parse_qs(parsed.query)
+        if parsed.path == "/playlist" or (
+            parsed.path == "/watch"
+            and not query_params.get("v")
+            and query_params.get("list")
+        ):
+            return "playlist", validate_youtube_playlist_url(raw_url)
+
+    return "video", validate_youtube_url(raw_url)
 
 
 def sanitize_filename(title: str) -> str:
@@ -129,8 +185,17 @@ def format_duration(seconds: int | float | None) -> str:
 def map_ytdlp_error(exc: Exception) -> str:
     """Convert yt-dlp errors into clear user-facing error messages."""
     message = str(exc).lower()
+    if "playlist" in message and (
+        "does not exist" in message or "not found" in message
+    ):
+        return (
+            "This playlist could not be found. Check that the URL is complete "
+            "and the playlist is public."
+        )
     if "private video" in message:
         return "This video is private and cannot be accessed."
+    if "private playlist" in message:
+        return "This playlist is private and cannot be accessed."
     if "members-only" in message or "join this channel" in message:
         return "This video is restricted to channel members."
     if "age" in message and ("confirm" in message or "sign in" in message):
@@ -174,6 +239,55 @@ def fetch_video_info(canonical_url: str) -> dict:
         raise ValueError("No downloadable audio stream was found for this video.")
 
     return info
+
+
+def fetch_playlist_info(canonical_url: str) -> dict:
+    """Retrieve at most the first supported number of playlist entries."""
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": False,
+        "playlistend": MAX_PLAYLIST_VIDEOS + 1,
+        "extract_flat": "in_playlist",
+        "skip_download": True,
+        "allowed_extractors": ["youtube", "youtube:tab"],
+        "socket_timeout": 20,
+    }
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(canonical_url, download=False)
+
+    if not info or info.get("_type") not in {"playlist", "multi_video"}:
+        raise ValueError("No playlist information was found for this URL.")
+
+    extracted_entries = list(
+        islice(info.get("entries") or [], MAX_PLAYLIST_VIDEOS + 1)
+    )
+    info["truncated"] = len(extracted_entries) > MAX_PLAYLIST_VIDEOS
+    entries = extracted_entries[:MAX_PLAYLIST_VIDEOS]
+    if not entries:
+        raise ValueError("This playlist does not contain any accessible videos.")
+
+    info["entries"] = entries
+    return info
+
+
+def playlist_entry_url(entry: dict | None) -> str | None:
+    """Return a validated canonical video URL for a playlist entry."""
+    if not entry:
+        return None
+
+    video_id = entry.get("id")
+    if isinstance(video_id, str) and YOUTUBE_ID_RE.fullmatch(video_id):
+        return f"https://www.youtube.com/watch?v={video_id}"
+
+    candidate = entry.get("webpage_url") or entry.get("url")
+    if not isinstance(candidate, str):
+        return None
+    try:
+        return validate_youtube_url(candidate)
+    except ValueError:
+        return None
 
 
 def find_ffmpeg() -> str | None:
@@ -233,6 +347,61 @@ def convert_audio_with_ffmpeg(
         raise RuntimeError("Audio conversion failed during FFmpeg processing.")
 
 
+def process_track(
+    canonical_url: str,
+    info: dict,
+    audio_format: str,
+    quality: str,
+    download_name_prefix: str = "",
+) -> dict:
+    """Download and convert one validated video into a uniquely named file."""
+    clean_title = sanitize_filename(info.get("title") or "audio")
+    download_stem = f"{download_name_prefix}{clean_title}"
+    unique_token = uuid.uuid4().hex[:8]
+    stored_filename = f"{download_stem}__{unique_token}.{audio_format}"
+    download_name = f"{download_stem}.{audio_format}"
+    output_path = DOWNLOAD_DIR / stored_filename
+
+    try:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            ydl_opts = {
+                "quiet": True,
+                "no_warnings": True,
+                "noplaylist": True,
+                "format": "bestaudio/best",
+                "outtmpl": os.path.join(tmp_dir, "source.%(ext)s"),
+                "max_filesize": MAX_SOURCE_FILESIZE,
+                "allowed_extractors": ["youtube"],
+                "socket_timeout": 20,
+            }
+
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.download([canonical_url])
+
+            downloaded_files = [
+                path
+                for path in Path(tmp_dir).iterdir()
+                if path.is_file() and not path.name.endswith(".part")
+            ]
+            if not downloaded_files:
+                raise RuntimeError("No audio file was downloaded.")
+
+            source_path = downloaded_files[0]
+            if source_path.stat().st_size > MAX_SOURCE_FILESIZE:
+                raise ValueError("The source audio exceeds the 100 MB size limit.")
+
+            convert_audio_with_ffmpeg(source_path, output_path, audio_format, quality)
+    except Exception:
+        output_path.unlink(missing_ok=True)
+        raise
+
+    return {
+        "filename": stored_filename,
+        "download_name": download_name,
+        "download_url": f"/download/{stored_filename}?download=1",
+    }
+
+
 @app.route("/")
 def index():
     """Render the TuneFetch home page."""
@@ -247,7 +416,23 @@ def analyze():
     raw_url = payload.get("url", "")
 
     try:
-        canonical_url = validate_youtube_url(raw_url)
+        url_type, canonical_url = validate_youtube_url_kind(raw_url)
+        if url_type == "playlist":
+            info = fetch_playlist_info(canonical_url)
+            return jsonify(
+                {
+                    "type": "playlist",
+                    "normalized_url": canonical_url,
+                    "title": info.get("title") or "Untitled Playlist",
+                    "channel": info.get("channel") or info.get("uploader") or "",
+                    "entry_count": len(info["entries"]),
+                    "max_playlist_videos": MAX_PLAYLIST_VIDEOS,
+                    "playlist_truncated": info.get("truncated", False),
+                    "supported_formats": ["mp3", "m4a", "wav"],
+                    "supported_qualities": ["128", "192", "256", "320"],
+                }
+            )
+
         info = fetch_video_info(canonical_url)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
@@ -306,62 +491,126 @@ def process():
     except Exception:
         return jsonify({"error": "Failed to validate the video before processing."}), 500
 
-    clean_title = sanitize_filename(info.get("title") or "audio")
-    unique_token = uuid.uuid4().hex[:8]
-    stored_filename = f"{clean_title}__{unique_token}.{audio_format}"
-    download_name = f"{clean_title}.{audio_format}"
-    output_path = DOWNLOAD_DIR / stored_filename
-
     try:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            ydl_opts = {
-                "quiet": True,
-                "no_warnings": True,
-                "noplaylist": True,
-                "format": "bestaudio/best",
-                "outtmpl": os.path.join(tmp_dir, "source.%(ext)s"),
-                "max_filesize": MAX_SOURCE_FILESIZE,
-                "allowed_extractors": ["youtube"],
-                "socket_timeout": 20,
-            }
-
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                ydl.download([canonical_url])
-
-            downloaded_files = [
-                path for path in Path(tmp_dir).iterdir() if path.is_file() and not path.name.endswith(".part")
-            ]
-            if not downloaded_files:
-                raise RuntimeError("No audio file was downloaded.")
-
-            source_path = downloaded_files[0]
-            if source_path.stat().st_size > MAX_SOURCE_FILESIZE:
-                raise ValueError("The source audio exceeds the 100 MB size limit.")
-
-            convert_audio_with_ffmpeg(source_path, output_path, audio_format, quality)
+        result = process_track(canonical_url, info, audio_format, quality)
     except ValueError as exc:
-        output_path.unlink(missing_ok=True)
         return jsonify({"error": str(exc)}), 400
     except yt_dlp.utils.DownloadError as exc:
-        output_path.unlink(missing_ok=True)
         return jsonify({"error": map_ytdlp_error(exc)}), 422
     except subprocess.TimeoutExpired:
-        output_path.unlink(missing_ok=True)
         return jsonify({"error": "Audio conversion timed out. Please try a shorter video."}), 504
     except RuntimeError as exc:
-        output_path.unlink(missing_ok=True)
         return jsonify({"error": str(exc)}), 500
     except Exception:
-        output_path.unlink(missing_ok=True)
         return jsonify({"error": "An unexpected error occurred while processing the audio."}), 500
 
     return jsonify(
         {
             "message": f"Audio ready in {audio_format.upper()} format.",
-            "filename": stored_filename,
-            "download_name": download_name,
-            "preview_url": f"/download/{stored_filename}",
-            "download_url": f"/download/{stored_filename}?download=1",
+            "filename": result["filename"],
+            "download_name": result["download_name"],
+            "preview_url": f"/download/{result['filename']}",
+            "download_url": result["download_url"],
+        }
+    )
+
+
+@app.route("/process-playlist", methods=["POST"])
+def process_playlist():
+    """Download and convert each accessible video from a bounded playlist."""
+    cleanup_expired_files()
+    payload = request.get_json(silent=True) or {}
+
+    raw_url = payload.get("url", "")
+    audio_format = str(payload.get("format", "")).lower().strip()
+    quality = str(payload.get("quality", "")).lower().strip()
+
+    if audio_format not in ALLOWED_FORMATS:
+        return jsonify({"error": "Unsupported audio format selected."}), 400
+    if audio_format != "wav" and quality not in ALLOWED_QUALITIES:
+        return jsonify({"error": "Unsupported audio quality selected."}), 400
+    if not find_ffmpeg():
+        return (
+            jsonify(
+                {
+                    "error": "FFmpeg was not found on your system PATH. Please install FFmpeg and restart the app."
+                }
+            ),
+            503,
+        )
+
+    try:
+        canonical_url = validate_youtube_playlist_url(raw_url)
+        info = fetch_playlist_info(canonical_url)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except yt_dlp.utils.DownloadError as exc:
+        return jsonify({"error": map_ytdlp_error(exc)}), 422
+    except Exception:
+        return jsonify({"error": "Failed to validate the playlist before processing."}), 500
+
+    tracks = []
+    failures = []
+    for index, entry in enumerate(info["entries"], start=1):
+        entry_data = entry if isinstance(entry, dict) else {}
+        entry_title = sanitize_filename(
+            entry_data.get("title") or f"Track {index:02d}"
+        )
+        canonical_video_url = playlist_entry_url(entry_data)
+        if not canonical_video_url:
+            failures.append(
+                {"title": entry_title, "error": "This playlist entry is unavailable."}
+            )
+            continue
+
+        try:
+            video_info = fetch_video_info(canonical_video_url)
+            tracks.append(
+                process_track(
+                    canonical_video_url,
+                    video_info,
+                    audio_format,
+                    quality,
+                    download_name_prefix=f"{index:02d} - ",
+                )
+            )
+        except ValueError as exc:
+            failures.append({"title": entry_title, "error": str(exc)})
+        except yt_dlp.utils.DownloadError as exc:
+            failures.append({"title": entry_title, "error": map_ytdlp_error(exc)})
+        except subprocess.TimeoutExpired:
+            failures.append(
+                {"title": entry_title, "error": "Audio conversion timed out."}
+            )
+        except Exception:
+            app.logger.exception("Unexpected error processing playlist track %s", index)
+            failures.append(
+                {"title": entry_title, "error": "This track could not be processed."}
+            )
+
+    if not tracks:
+        return (
+            jsonify(
+                {
+                    "error": "No tracks could be processed from this playlist.",
+                    "failed": failures,
+                }
+            ),
+            422,
+        )
+
+    message = f"Processed {len(tracks)} of {len(info['entries'])} playlist tracks."
+    playlist_truncated = info.get("truncated", False)
+    if playlist_truncated:
+        message += f" Only the first {MAX_PLAYLIST_VIDEOS} playlist entries were included."
+
+    return jsonify(
+        {
+            "message": message,
+            "playlist_title": info.get("title") or "Untitled Playlist",
+            "tracks": tracks,
+            "failed": failures,
+            "playlist_truncated": playlist_truncated,
         }
     )
 

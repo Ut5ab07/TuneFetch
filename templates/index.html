@@ -41,7 +41,7 @@
                         type="url"
                         id="youtube-url"
                         name="url"
-                        placeholder="Paste a YouTube video URL (e.g., https://www.youtube.com/watch?v=...)"
+                        placeholder="Paste a YouTube video or playlist URL"
                         autocomplete="off"
                         required
                     >
@@ -66,7 +66,7 @@
 
         <section id="video-section" class="card video-card hidden" aria-label="Video Information and Audio Settings">
             <div class="video-info">
-                <div class="thumbnail-wrapper">
+                <div id="thumbnail-wrapper" class="thumbnail-wrapper">
                     <img id="video-thumbnail" src="" alt="Video thumbnail">
                     <span id="video-duration" class="duration-badge">0:00</span>
                 </div>
@@ -114,8 +114,14 @@
                 <span id="success-text">Your audio has been processed and is ready to download.</span>
             </div>
 
-            <div class="preview-box">
+            <div id="playlist-results" class="playlist-results hidden">
                 <p id="output-filename" class="output-filename"></p>
+                <ul id="playlist-download-list" class="playlist-download-list"></ul>
+                <div id="playlist-failures" class="playlist-failures hidden"></div>
+            </div>
+
+            <div class="preview-box">
+                <p id="single-output-filename" class="output-filename"></p>
                 <audio id="audio-preview" controls preload="metadata"></audio>
             </div>
 
