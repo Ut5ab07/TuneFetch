@@ -44,6 +44,7 @@ MAX_SOURCE_FILESIZE = 100 * 1024 * 1024  # 100 MB max source download
 PLAYLIST_BATCH_SIZE = 100
 FFMPEG_TIMEOUT_SECONDS = 180
 FILE_TTL_SECONDS = 15 * 60  # Clean up un-downloaded previews after 15 minutes
+FRONTEND_ORIGIN = "https://splendid-cucurucho-bf0eaf.netlify.app"
 
 app = Flask(
     __name__,
@@ -55,9 +56,11 @@ app = Flask(
 @app.after_request
 def add_cors_headers(response: Response) -> Response:
     """Allow browser clients on other origins to call this public API."""
-    response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Headers"] = "Content-Type"
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    if request.headers.get("Origin") == FRONTEND_ORIGIN:
+        response.headers["Access-Control-Allow-Origin"] = FRONTEND_ORIGIN
+        response.headers["Vary"] = "Origin"
+        response.headers["Access-Control-Allow-Headers"] = "Content-Type"
+        response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
     return response
 
 
