@@ -14,7 +14,8 @@ import yt_dlp
 from flask import Flask, Response, jsonify, render_template, request, send_from_directory
 
 BASE_DIR = Path(__file__).resolve().parent
-DOWNLOAD_DIR = BASE_DIR / "downloads"
+PROJECT_DIR = BASE_DIR.parent
+DOWNLOAD_DIR = PROJECT_DIR / "downloads"
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 ALLOWED_HOSTS = {
@@ -40,11 +41,15 @@ WINDOWS_RESERVED_NAMES = {
 MAX_URL_LENGTH = 2048
 MAX_DURATION_SECONDS = 30 * 60  # 30 minutes max
 MAX_SOURCE_FILESIZE = 100 * 1024 * 1024  # 100 MB max source download
-MAX_PLAYLIST_VIDEOS = 100
+PLAYLIST_BATCH_SIZE = 100
 FFMPEG_TIMEOUT_SECONDS = 180
 FILE_TTL_SECONDS = 15 * 60  # Clean up un-downloaded previews after 15 minutes
 
-app = Flask(__name__)
+app = Flask(
+    __name__,
+    template_folder=str(PROJECT_DIR / "frontend" / "templates"),
+    static_folder=str(PROJECT_DIR / "frontend" / "static"),
+)
 
 
 def cleanup_expired_files(max_age_seconds: int = FILE_TTL_SECONDS) -> None:
@@ -241,13 +246,14 @@ def fetch_video_info(canonical_url: str) -> dict:
     return info
 
 
-def fetch_playlist_info(canonical_url: str) -> dict:
-    """Retrieve at most the first supported number of playlist entries."""
+def fetch_playlist_info(canonical_url: str, playlist_start: int = 1) -> dict:
+    """Retrieve one playlist batch and detect whether another batch follows."""
     ydl_opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": False,
-        "playlistend": MAX_PLAYLIST_VIDEOS + 1,
+        "playliststart": playlist_start,
+        "playlistend": playlist_start + PLAYLIST_BATCH_SIZE,
         "extract_flat": "in_playlist",
         "skip_download": True,
         "allowed_extractors": ["youtube", "youtube:tab"],
@@ -261,11 +267,11 @@ def fetch_playlist_info(canonical_url: str) -> dict:
         raise ValueError("No playlist information was found for this URL.")
 
     extracted_entries = list(
-        islice(info.get("entries") or [], MAX_PLAYLIST_VIDEOS + 1)
+        islice(info.get("entries") or [], PLAYLIST_BATCH_SIZE + 1)
     )
-    info["truncated"] = len(extracted_entries) > MAX_PLAYLIST_VIDEOS
-    entries = extracted_entries[:MAX_PLAYLIST_VIDEOS]
-    if not entries:
+    info["has_more_entries"] = len(extracted_entries) > PLAYLIST_BATCH_SIZE
+    entries = extracted_entries[:PLAYLIST_BATCH_SIZE]
+    if not entries and playlist_start == 1:
         raise ValueError("This playlist does not contain any accessible videos.")
 
     info["entries"] = entries
@@ -412,7 +418,9 @@ def index():
 def analyze():
     """Validate the submitted YouTube URL and return video metadata."""
     cleanup_expired_files()
-    payload = request.get_json(silent=True) or {}
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "Request body must be a JSON object."}), 400
     raw_url = payload.get("url", "")
 
     try:
@@ -426,8 +434,8 @@ def analyze():
                     "title": info.get("title") or "Untitled Playlist",
                     "channel": info.get("channel") or info.get("uploader") or "",
                     "entry_count": len(info["entries"]),
-                    "max_playlist_videos": MAX_PLAYLIST_VIDEOS,
-                    "playlist_truncated": info.get("truncated", False),
+                    "playlist_batch_size": PLAYLIST_BATCH_SIZE,
+                    "has_more_entries": info["has_more_entries"],
                     "supported_formats": ["mp3", "m4a", "wav"],
                     "supported_qualities": ["128", "192", "256", "320"],
                 }
@@ -459,7 +467,9 @@ def analyze():
 def process():
     """Download authorized audio via yt-dlp and convert it with FFmpeg."""
     cleanup_expired_files()
-    payload = request.get_json(silent=True) or {}
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "Request body must be a JSON object."}), 400
 
     raw_url = payload.get("url", "")
     audio_format = str(payload.get("format", "")).lower().strip()
@@ -517,9 +527,11 @@ def process():
 
 @app.route("/process-playlist", methods=["POST"])
 def process_playlist():
-    """Download and convert each accessible video from a bounded playlist."""
+    """Download and convert accessible playlist videos in batches."""
     cleanup_expired_files()
-    payload = request.get_json(silent=True) or {}
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "Request body must be a JSON object."}), 400
 
     raw_url = payload.get("url", "")
     audio_format = str(payload.get("format", "")).lower().strip()
@@ -551,42 +563,94 @@ def process_playlist():
 
     tracks = []
     failures = []
-    for index, entry in enumerate(info["entries"], start=1):
-        entry_data = entry if isinstance(entry, dict) else {}
-        entry_title = sanitize_filename(
-            entry_data.get("title") or f"Track {index:02d}"
-        )
-        canonical_video_url = playlist_entry_url(entry_data)
-        if not canonical_video_url:
-            failures.append(
-                {"title": entry_title, "error": "This playlist entry is unavailable."}
+    total_entries = 0
+    track_number = 0
+    playlist_start = 1
+    batch_info = info
+    while True:
+        batch_entries = batch_info["entries"]
+        total_entries += len(batch_entries)
+        for entry in batch_entries:
+            track_number += 1
+            entry_data = entry if isinstance(entry, dict) else {}
+            entry_title = sanitize_filename(
+                entry_data.get("title") or f"Track {track_number:02d}"
             )
-            continue
-
-        try:
-            video_info = fetch_video_info(canonical_video_url)
-            tracks.append(
-                process_track(
-                    canonical_video_url,
-                    video_info,
-                    audio_format,
-                    quality,
-                    download_name_prefix=f"{index:02d} - ",
+            canonical_video_url = playlist_entry_url(entry_data)
+            if not canonical_video_url:
+                failures.append(
+                    {
+                        "title": entry_title,
+                        "error": "This playlist entry is unavailable.",
+                    }
                 )
+                continue
+
+            try:
+                video_info = fetch_video_info(canonical_video_url)
+                tracks.append(
+                    process_track(
+                        canonical_video_url,
+                        video_info,
+                        audio_format,
+                        quality,
+                        download_name_prefix=f"{track_number:02d} - ",
+                    )
+                )
+            except ValueError as exc:
+                failures.append({"title": entry_title, "error": str(exc)})
+            except yt_dlp.utils.DownloadError as exc:
+                failures.append(
+                    {"title": entry_title, "error": map_ytdlp_error(exc)}
+                )
+            except subprocess.TimeoutExpired:
+                failures.append(
+                    {"title": entry_title, "error": "Audio conversion timed out."}
+                )
+            except Exception:
+                app.logger.exception(
+                    "Unexpected error processing playlist track %s", track_number
+                )
+                failures.append(
+                    {"title": entry_title, "error": "This track could not be processed."}
+                )
+
+        if not batch_info.get("has_more_entries", False):
+            break
+
+        playlist_start += PLAYLIST_BATCH_SIZE
+        try:
+            batch_info = fetch_playlist_info(
+                canonical_url, playlist_start=playlist_start
             )
         except ValueError as exc:
-            failures.append({"title": entry_title, "error": str(exc)})
+            failures.append(
+                {
+                    "title": f"Playlist batch starting at entry {playlist_start}",
+                    "error": str(exc),
+                }
+            )
+            break
         except yt_dlp.utils.DownloadError as exc:
-            failures.append({"title": entry_title, "error": map_ytdlp_error(exc)})
-        except subprocess.TimeoutExpired:
             failures.append(
-                {"title": entry_title, "error": "Audio conversion timed out."}
+                {
+                    "title": f"Playlist batch starting at entry {playlist_start}",
+                    "error": map_ytdlp_error(exc),
+                }
             )
+            break
         except Exception:
-            app.logger.exception("Unexpected error processing playlist track %s", index)
-            failures.append(
-                {"title": entry_title, "error": "This track could not be processed."}
+            app.logger.exception(
+                "Unexpected error retrieving playlist batch starting at entry %s",
+                playlist_start,
             )
+            failures.append(
+                {
+                    "title": f"Playlist batch starting at entry {playlist_start}",
+                    "error": "This playlist batch could not be retrieved.",
+                }
+            )
+            break
 
     if not tracks:
         return (
@@ -599,10 +663,10 @@ def process_playlist():
             422,
         )
 
-    message = f"Processed {len(tracks)} of {len(info['entries'])} playlist tracks."
-    playlist_truncated = info.get("truncated", False)
-    if playlist_truncated:
-        message += f" Only the first {MAX_PLAYLIST_VIDEOS} playlist entries were included."
+    message = (
+        f"Processed {len(tracks)} of {total_entries} playlist tracks "
+        f"in batches of up to {PLAYLIST_BATCH_SIZE}."
+    )
 
     return jsonify(
         {
@@ -610,7 +674,6 @@ def process_playlist():
             "playlist_title": info.get("title") or "Untitled Playlist",
             "tracks": tracks,
             "failed": failures,
-            "playlist_truncated": playlist_truncated,
         }
     )
 

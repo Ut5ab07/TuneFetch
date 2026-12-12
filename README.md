@@ -6,22 +6,22 @@ TuneFetch is a lightweight web application built with Python, Flask, HTML, CSS, 
 
 ```text
 TuneFetch/
-│
-├── app.py
-├── requirements.txt
-├── README.md
-│
-├── templates/
-│   └── index.html
-│
-├── static/
-│   ├── style.css
-│   └── script.js
-│
-├── tests/
-│   └── test_playlist_support.py
-│
-└── downloads/
++-- backend/
+|   +-- __init__.py
+|   +-- app.py
+|   +-- requirements.txt
+|   +-- tests/
+|       +-- test_playlist_support.py
++-- frontend/
+|   +-- static/
+|   |   +-- script.js
+|   |   +-- style.css
+|   +-- templates/
+|       +-- index.html
++-- downloads/
++-- .vscode/
++-- README.md
++-- venv/
 ```
 
 ## Prerequisites
@@ -58,7 +58,7 @@ venv\Scripts\activate
 **Step 4: Install dependencies**
 
 ```bash
-pip install -r requirements.txt
+pip install -r backend/requirements.txt
 ```
 
 **Step 5: Verify installation**
@@ -72,7 +72,7 @@ python -c "import flask, yt_dlp; print('Setup successful')"
 Ensure the virtual environment is activated, then run:
 
 ```bash
-python app.py
+python backend/app.py
 ```
 
 Open your browser and visit:
@@ -84,7 +84,7 @@ http://127.0.0.1:5000
 ## Security & Limits
 
 - Only processes YouTube video and playlist URLs (`youtube.com`, `youtu.be`, `music.youtube.com`).
-- Playlist processing handles up to 100 entries per request. If a playlist is longer, its first 100 entries are processed. Each track excludes live streams, enforces a 30-minute duration limit, and caps source downloads at 100 MB.
+- Playlist entries are fetched and processed sequentially in batches of up to 100 until the playlist is complete. Each track excludes live streams, enforces a 30-minute duration limit, and caps source downloads at 100 MB.
 - Sanitizes output filenames and prevents directory traversal on `/download/<filename>`.
 - Deletes intermediate temporary files immediately and removes processed files after download (with automatic expiry for un-downloaded previews).
 - Intended strictly for content you own or have permission to download.

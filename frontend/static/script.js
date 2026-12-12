@@ -182,7 +182,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
             if (data.failed && data.failed.length > 0) {
                 const heading = document.createElement("p");
-                heading.textContent = `Skipped ${data.failed.length} unavailable or unsupported track(s):`;
+                heading.textContent = `Skipped or unable to retrieve ${data.failed.length} track(s) or batch(es):`;
                 playlistFailures.appendChild(heading);
 
                 const failedList = document.createElement("ul");
@@ -284,18 +284,19 @@ document.addEventListener("DOMContentLoaded", () => {
 
             analyzedUrl = data.normalized_url || url;
             analyzedIsPlaylist = data.type === "playlist";
+            const playlistTrackCount = data.has_more_entries
+                ? `${data.entry_count}+`
+                : data.entry_count;
             thumbnailWrapper.classList.toggle("hidden", analyzedIsPlaylist);
             videoThumbnail.src = analyzedIsPlaylist ? "" : (data.thumbnail || "");
             videoThumbnail.alt = data.title ? `${data.title} thumbnail` : "Video thumbnail";
             videoDuration.textContent = analyzedIsPlaylist
-                ? `${data.entry_count} tracks`
+                ? `${playlistTrackCount} tracks`
                 : (data.duration_formatted || "0:00");
             videoTitle.textContent = data.title || "Untitled Video";
             videoChannel.textContent = data.channel ? `Channel: ${data.channel}` : "Channel: Unavailable";
             videoMeta.textContent = analyzedIsPlaylist
-                ? (data.playlist_truncated
-                    ? `Playlist has more than ${data.max_playlist_videos} tracks; the first ${data.max_playlist_videos} will be processed`
-                    : `Playlist · ${data.entry_count} tracks (maximum ${data.max_playlist_videos})`)
+                ? `Playlist · all tracks will be processed in batches of up to ${data.playlist_batch_size}`
                 : (data.duration_formatted ? `Duration: ${data.duration_formatted}` : "");
             processBtn.textContent = analyzedIsPlaylist ? "Process Playlist" : "Process Audio";
 

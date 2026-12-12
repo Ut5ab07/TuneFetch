@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
-import app as tune_fetch
+from backend import app as tune_fetch
 
 
 class PlaylistUrlTests(unittest.TestCase):
@@ -48,7 +48,7 @@ class PlaylistUrlTests(unittest.TestCase):
 
 
 class PlaylistLimitTests(unittest.TestCase):
-    def test_playlist_extraction_keeps_first_100_and_marks_longer_playlists(self):
+    def test_playlist_extraction_returns_first_batch_and_detects_more(self):
         fake_info = {
             "_type": "playlist",
             "entries": [{"id": f"{i:011d}"} for i in range(101)],
@@ -64,6 +64,7 @@ class PlaylistLimitTests(unittest.TestCase):
                 "https://www.youtube.com/playlist?list=PLabc_123"
             )
 
+        self.assertEqual(factory.call_args.args[0]["playliststart"], 1)
         self.assertEqual(factory.call_args.args[0]["playlistend"], 101)
         self.assertIn(
             "youtube:tab",
@@ -72,9 +73,32 @@ class PlaylistLimitTests(unittest.TestCase):
         self.assertEqual(len(info["entries"]), 100)
         self.assertEqual(info["entries"][0]["id"], "00000000000")
         self.assertEqual(info["entries"][-1]["id"], "00000000099")
-        self.assertTrue(info["truncated"])
+        self.assertTrue(info["has_more_entries"])
 
-    def test_playlist_with_exactly_100_entries_is_not_marked_truncated(self):
+    def test_second_playlist_batch_starts_after_first_100_entries(self):
+        fake_info = {
+            "_type": "playlist",
+            "entries": [{"id": f"{i:011d}"} for i in range(100, 201)],
+        }
+        fake_ydl = MagicMock()
+        fake_ydl.__enter__.return_value = fake_ydl
+        fake_ydl.extract_info.return_value = fake_info
+
+        with patch.object(
+            tune_fetch.yt_dlp, "YoutubeDL", return_value=fake_ydl
+        ) as factory:
+            info = tune_fetch.fetch_playlist_info(
+                "https://www.youtube.com/playlist?list=PLabc_123",
+                playlist_start=101,
+            )
+
+        self.assertEqual(factory.call_args.args[0]["playliststart"], 101)
+        self.assertEqual(factory.call_args.args[0]["playlistend"], 201)
+        self.assertEqual(info["entries"][0]["id"], "00000000100")
+        self.assertEqual(len(info["entries"]), 100)
+        self.assertTrue(info["has_more_entries"])
+
+    def test_playlist_with_exactly_100_entries_has_no_next_batch(self):
         fake_info = {
             "_type": "playlist",
             "entries": [{"id": f"{i:011d}"} for i in range(100)],
@@ -89,7 +113,7 @@ class PlaylistLimitTests(unittest.TestCase):
             )
 
         self.assertEqual(len(info["entries"]), 100)
-        self.assertFalse(info["truncated"])
+        self.assertFalse(info["has_more_entries"])
 
     def test_missing_playlist_error_is_explained(self):
         error = tune_fetch.map_ytdlp_error(
@@ -115,7 +139,7 @@ class PlaylistRouteTests(unittest.TestCase):
                 "title": "My Playlist",
                 "channel": "My Channel",
                 "entries": [{"id": "abcdefghijk"}, {"id": "lmnopqrstuv"}],
-                "truncated": True,
+                "has_more_entries": True,
             },
         ):
             response = self.client.post(
@@ -126,8 +150,8 @@ class PlaylistRouteTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json["type"], "playlist")
         self.assertEqual(response.json["entry_count"], 2)
-        self.assertEqual(response.json["max_playlist_videos"], 100)
-        self.assertTrue(response.json["playlist_truncated"])
+        self.assertEqual(response.json["playlist_batch_size"], 100)
+        self.assertTrue(response.json["has_more_entries"])
 
     def test_analyze_explains_when_youtube_cannot_find_the_playlist(self):
         with patch.object(
@@ -157,7 +181,7 @@ class PlaylistRouteTests(unittest.TestCase):
                         {"id": "abcdefghijk", "title": "First"},
                         {"title": "Unavailable"},
                     ],
-                    "truncated": True,
+                    "has_more_entries": False,
                 },
             ),
             patch.object(
@@ -188,8 +212,78 @@ class PlaylistRouteTests(unittest.TestCase):
         self.assertEqual(len(response.json["tracks"]), 1)
         self.assertIn("download_url", response.json["tracks"][0])
         self.assertEqual(response.json["failed"][0]["title"], "Unavailable")
-        self.assertTrue(response.json["playlist_truncated"])
-        self.assertIn("first 100 playlist entries", response.json["message"])
+        self.assertIn("Processed 1 of 2 playlist tracks", response.json["message"])
+
+    def test_playlist_process_continues_through_all_batches(self):
+        entries = [
+            {"id": f"{index:011d}", "title": f"Track {index + 1}"}
+            for index in range(201)
+        ]
+        playlist_pages = [
+            {
+                "title": "Long Playlist",
+                "entries": entries[:100],
+                "has_more_entries": True,
+            },
+            {
+                "title": "Long Playlist",
+                "entries": entries[100:200],
+                "has_more_entries": True,
+            },
+            {
+                "title": "Long Playlist",
+                "entries": entries[200:],
+                "has_more_entries": False,
+            },
+        ]
+
+        def fake_process_track(
+            _url, _info, _audio_format, _quality, download_name_prefix=""
+        ):
+            return {
+                "filename": f"{download_name_prefix}track.mp3",
+                "download_name": f"{download_name_prefix}track.mp3",
+                "download_url": f"/download/{download_name_prefix}track.mp3",
+            }
+
+        with (
+            patch.object(tune_fetch, "find_ffmpeg", return_value="ffmpeg"),
+            patch.object(
+                tune_fetch, "fetch_playlist_info", side_effect=playlist_pages
+            ) as fetch_playlist,
+            patch.object(
+                tune_fetch,
+                "fetch_video_info",
+                return_value={"title": "Track", "duration": 60, "formats": []},
+            ) as fetch_video,
+            patch.object(
+                tune_fetch, "process_track", side_effect=fake_process_track
+            ),
+        ):
+            response = self.client.post(
+                "/process-playlist",
+                json={
+                    "url": "https://www.youtube.com/playlist?list=PLabc_123",
+                    "format": "mp3",
+                    "quality": "320",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.json["tracks"]), 201)
+        self.assertEqual(response.json["tracks"][0]["download_name"], "01 - track.mp3")
+        self.assertEqual(
+            response.json["tracks"][-1]["download_name"], "201 - track.mp3"
+        )
+        self.assertIn("Processed 201 of 201 playlist tracks", response.json["message"])
+        self.assertEqual(fetch_playlist.call_count, 3)
+        self.assertEqual(
+            fetch_playlist.call_args_list[1].kwargs["playlist_start"], 101
+        )
+        self.assertEqual(
+            fetch_playlist.call_args_list[2].kwargs["playlist_start"], 201
+        )
+        self.assertEqual(fetch_video.call_count, 201)
 
     def test_single_video_process_route_keeps_its_response_shape(self):
         with (
