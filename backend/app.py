@@ -327,6 +327,15 @@ def find_ffmpeg() -> str | None:
         if candidate.is_file():
             return str(candidate)
 
+    try:
+        from imageio_ffmpeg import get_ffmpeg_exe
+
+        bundled_ffmpeg = Path(get_ffmpeg_exe())
+        if bundled_ffmpeg.is_file():
+            return str(bundled_ffmpeg)
+    except (ImportError, OSError, RuntimeError):
+        pass
+
     winget_packages = Path(local_app_data) / "Microsoft" / "WinGet" / "Packages"
     if winget_packages.is_dir():
         for match in winget_packages.glob("Gyan.FFmpeg*/*/bin/ffmpeg.exe"):
@@ -342,7 +351,7 @@ def convert_audio_with_ffmpeg(
     """Convert downloaded source media to the requested audio format using FFmpeg."""
     ffmpeg_bin = find_ffmpeg()
     if not ffmpeg_bin:
-        raise RuntimeError("FFmpeg is not installed or not available on the system PATH.")
+        raise RuntimeError("FFmpeg is unavailable. Ensure imageio-ffmpeg is installed and redeploy the app.")
 
     command = [ffmpeg_bin, "-y", "-i", str(source_path), "-vn"]
 
@@ -500,7 +509,7 @@ def process():
         return (
             jsonify(
                 {
-                    "error": "FFmpeg was not found on your system PATH. Please install FFmpeg and restart the app."
+                    "error": "FFmpeg is unavailable. Ensure imageio-ffmpeg is installed and redeploy the app."
                 }
             ),
             503,
@@ -560,7 +569,7 @@ def process_playlist():
         return (
             jsonify(
                 {
-                    "error": "FFmpeg was not found on your system PATH. Please install FFmpeg and restart the app."
+                    "error": "FFmpeg is unavailable. Ensure imageio-ffmpeg is installed and redeploy the app."
                 }
             ),
             503,
