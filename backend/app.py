@@ -52,6 +52,15 @@ app = Flask(
 )
 
 
+@app.after_request
+def add_cors_headers(response: Response) -> Response:
+    """Allow browser clients on other origins to call this public API."""
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    return response
+
+
 def cleanup_expired_files(max_age_seconds: int = FILE_TTL_SECONDS) -> None:
     """Remove stale files from the downloads directory older than max_age_seconds."""
     now = time.time()

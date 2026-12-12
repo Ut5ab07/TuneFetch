@@ -1,4 +1,10 @@
 document.addEventListener("DOMContentLoaded", () => {
+    const API_BASE_URL = "https://tune-fetch-5ri1-sigma.vercel.app";
+
+    function apiUrl(path) {
+        return new URL(path, API_BASE_URL).toString();
+    }
+
     const analyzeForm = document.getElementById("analyze-form");
     const processForm = document.getElementById("process-form");
     const urlInput = document.getElementById("youtube-url");
@@ -145,7 +151,7 @@ document.addEventListener("DOMContentLoaded", () => {
         const qualityLabel = format === "wav" ? "Lossless" : `${quality} kbps`;
         showStatus(`Downloading and converting audio to ${format.toUpperCase()} (${qualityLabel})...`);
 
-        const response = await fetch(analyzedIsPlaylist ? "/process-playlist" : "/process", {
+        const response = await fetch(apiUrl(analyzedIsPlaylist ? "/process-playlist" : "/process"), {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -173,7 +179,7 @@ document.addEventListener("DOMContentLoaded", () => {
             data.tracks.forEach((track) => {
                 const item = document.createElement("li");
                 const link = document.createElement("a");
-                link.href = track.download_url;
+                link.href = apiUrl(track.download_url);
                 link.textContent = track.download_name;
                 link.setAttribute("download", track.download_name);
                 item.appendChild(link);
@@ -203,7 +209,7 @@ document.addEventListener("DOMContentLoaded", () => {
         }
 
         showStatus("Starting download...");
-        const fileResponse = await fetch(data.download_url);
+        const fileResponse = await fetch(apiUrl(data.download_url));
         if (!fileResponse.ok) {
             throw new Error("Failed to download the processed audio file.");
         }
@@ -271,7 +277,7 @@ document.addEventListener("DOMContentLoaded", () => {
         showStatus("Validating URL and fetching video information...");
 
         try {
-            const response = await fetch("/analyze", {
+            const response = await fetch(apiUrl("/analyze"), {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ url }),
