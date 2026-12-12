@@ -15,7 +15,10 @@ from flask import Flask, Response, jsonify, render_template, request, send_from_
 
 BASE_DIR = Path(__file__).resolve().parent
 PROJECT_DIR = BASE_DIR.parent
-DOWNLOAD_DIR = PROJECT_DIR / "downloads"
+if os.environ.get("VERCEL") == "1":
+    DOWNLOAD_DIR = Path(tempfile.gettempdir()) / "tunefetch-downloads"
+else:
+    DOWNLOAD_DIR = PROJECT_DIR / "downloads"
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 ALLOWED_HOSTS = {
